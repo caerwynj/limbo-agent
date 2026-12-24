@@ -7,10 +7,12 @@ implement Agent;
 #   1. Single tool: `shell` (Inferno sh) over the 9P namespace.
 #   2. Ultra-minimal descriptive runtime prompt (no rigid workflows).
 #   3. Self-managed context: live turns live as files in /n/llm/<conn>/messages/
-#      and a JSON snapshot is written to transcript.json after every turn.
-#   4. Live meter appended to each tool result (turns, context %, cost, elapsed).
+#      (the model can inspect, rm, or `echo 'trim keep N' > /n/llm/<conn>/ctl`).
+#   4. Persistent memory & transcript: SQLite3 + FTS5 via emu's $Sqlite module,
+#      allowing the agent to search prior sessions via `sql <dbpath> ...`.
+#   5. Live meter appended to each tool result (turns, context %, cost, elapsed).
 #
-# Usage: agent [-q] [-t transcript.json] [llmconn]
+# Usage: agent [-q] [-d dbpath] [llmconn]
 #
 
 include "sys.m";
@@ -26,6 +28,8 @@ include "json.m";
 	JValue: import json;
 include "sh.m";
 	sh: Sh;
+include "sqlite.m";
+	sqlite: Sqlite;
 
 Agent: module
 {
@@ -45,11 +49,14 @@ max_context: int = 1024*64;
 price_prompt: real = 0.0;
 price_completion: real = 0.0;
 quietmode: int = 0;
-transcript_path: string = "transcript.json";
 
 start_ms: int = 0;
 turn_count: int = 0;
 cum_cost: real = 0.0;
+
+dbpath: string = "transcript.db";
+dbconn: ref Sqlite->Conn;
+session_id: int = 0;
 
 logf(s: string)
 {
@@ -67,6 +74,7 @@ init(ctxt: ref Draw->Context, argv: list of string)
 	json = load JSON JSON->PATH;
 	json->init(bufio);
 	sh = load Sh Sh->PATH;
+	sqlite = load Sqlite Sqlite->PATH;
 
 	start_ms = sys->millisec();
 
@@ -77,8 +85,8 @@ init(ctxt: ref Draw->Context, argv: list of string)
 		argv = tl argv;
 		if(opt == "-q")
 			quietmode = 1;
-		else if(opt == "-t" && argv != nil) {
-			transcript_path = hd argv;
+		else if((opt == "-d" || opt == "-t") && argv != nil) {
+			dbpath = hd argv;
 			argv = tl argv;
 		}
 	}
@@ -91,9 +99,10 @@ init(ctxt: ref Draw->Context, argv: list of string)
 		logf("Acquired active session connection from clone.\n");
 	}
 
-	logf(sys->sprint("Starting Agent on /n/llm/%s (transcript: %s)\n", llmconn, transcript_path));
+	logf(sys->sprint("Starting Agent on /n/llm/%s (memory db: %s)\n", llmconn, dbpath));
 
 	fetch_info();
+	db_init();
 
 	sys_prompt := build_system_prompt();
 	tools_md := load_or(list of {"/lib/llm/tools.md", "./tools.md"}, default_tools_md());
@@ -101,10 +110,12 @@ init(ctxt: ref Draw->Context, argv: list of string)
 	send_ctl("reset");
 	if(!setup_session(sys_prompt, tools_md)) {
 		logf("Error: failed to set up session.\n");
+		db_close();
 		return;
 	}
 
 	agent_loop(ctxt, sys_prompt, tools_md);
+	db_close();
 }
 
 trimws(s: string): string
@@ -163,6 +174,134 @@ fetch_info()
 	}
 }
 
+# --- SQLite3 + FTS5 Transcript & Memory ($Sqlite) -----------------------
+
+db_exec(sql: string): int
+{
+	if(dbconn == nil)
+		return 0;
+	(stmt, rc) := sqlite->prepare(dbconn, sql);
+	if(rc != Sqlite->OK || stmt == nil) {
+		logf(sys->sprint("[sqlite] prepare failed (rc=%d): %s\n", rc, sql));
+		return 0;
+	}
+	src := sqlite->step(stmt);
+	sqlite->finalize(stmt);
+	return src == Sqlite->DONE || src == Sqlite->ROW;
+}
+
+db_init()
+{
+	if(sqlite == nil) {
+		logf("[sqlite] $Sqlite module unavailable; transcript/memory disabled.\n");
+		return;
+	}
+	(conn, rc) := sqlite->open(dbpath);
+	if(rc != Sqlite->OK || conn == nil) {
+		logf(sys->sprint("[sqlite] open %s failed (rc=%d)\n", dbpath, rc));
+		return;
+	}
+	dbconn = conn;
+
+	db_exec(
+		"CREATE TABLE IF NOT EXISTS sessions (" +
+		"id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+		"started_ms INTEGER, " +
+		"model TEXT, " +
+		"llmconn TEXT, " +
+		"mode TEXT)"
+	);
+	db_exec(
+		"CREATE TABLE IF NOT EXISTS turns (" +
+		"id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+		"session_id INTEGER, " +
+		"turn_index INTEGER, " +
+		"ts_ms INTEGER, " +
+		"role TEXT, " +
+		"content TEXT, " +
+		"tool_calls TEXT, " +
+		"tool_call_id TEXT, " +
+		"finish_reason TEXT, " +
+		"elapsed_ms INTEGER, " +
+		"est_tokens INTEGER, " +
+		"est_cost REAL)"
+	);
+	db_exec(
+		"CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(" +
+		"role, content, tool_calls, content='turns', content_rowid='id')"
+	);
+	db_exec(
+		"CREATE TRIGGER IF NOT EXISTS turns_ai AFTER INSERT ON turns BEGIN " +
+		"INSERT INTO turns_fts(rowid, role, content, tool_calls) " +
+		"VALUES (new.id, new.role, new.content, new.tool_calls); END"
+	);
+
+	mode := "interactive";
+	if(quietmode)
+		mode = "quiet";
+
+	(stmt, prc) := sqlite->prepare(dbconn,
+		"INSERT INTO sessions (started_ms, model, llmconn, mode) VALUES (?, ?, ?, ?)");
+	if(prc == Sqlite->OK && stmt != nil) {
+		sqlite->bind_int(stmt, 1, start_ms);
+		sqlite->bind_text(stmt, 2, model_name);
+		sqlite->bind_text(stmt, 3, llmconn);
+		sqlite->bind_text(stmt, 4, mode);
+		sqlite->step(stmt);
+		sqlite->finalize(stmt);
+	}
+
+	(qstmt, qrc) := sqlite->prepare(dbconn, "SELECT last_insert_rowid()");
+	if(qrc == Sqlite->OK && qstmt != nil) {
+		if(sqlite->step(qstmt) == Sqlite->ROW)
+			session_id = sqlite->column_int(qstmt, 0);
+		sqlite->finalize(qstmt);
+	}
+	logf(sys->sprint("[sqlite] session %d opened in %s\n", session_id, dbpath));
+}
+
+db_log_turn(turn_idx: int, role, content, tool_calls, tool_call_id, finish_reason: string, elapsed_ms, est_toks: int, cost: real)
+{
+	if(dbconn == nil)
+		return;
+	(stmt, rc) := sqlite->prepare(dbconn,
+		"INSERT INTO turns (session_id, turn_index, ts_ms, role, content, tool_calls, tool_call_id, finish_reason, elapsed_ms, est_tokens, est_cost) " +
+		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+	if(rc != Sqlite->OK || stmt == nil)
+		return;
+	if(content == nil)
+		content = "";
+	if(tool_calls == nil)
+		tool_calls = "";
+	if(tool_call_id == nil)
+		tool_call_id = "";
+	if(finish_reason == nil)
+		finish_reason = "";
+	sqlite->bind_int(stmt, 1, session_id);
+	sqlite->bind_int(stmt, 2, turn_idx);
+	sqlite->bind_int(stmt, 3, sys->millisec());
+	sqlite->bind_text(stmt, 4, role);
+	sqlite->bind_text(stmt, 5, content);
+	sqlite->bind_text(stmt, 6, tool_calls);
+	sqlite->bind_text(stmt, 7, tool_call_id);
+	sqlite->bind_text(stmt, 8, finish_reason);
+	sqlite->bind_int(stmt, 9, elapsed_ms);
+	sqlite->bind_int(stmt, 10, est_toks);
+	sqlite->bind_real(stmt, 11, cost);
+	sqlite->step(stmt);
+	sqlite->finalize(stmt);
+}
+
+db_close()
+{
+	if(dbconn != nil) {
+		sqlite->close(dbconn);
+		dbconn = nil;
+	}
+}
+
+# --- Prompt & Session Setup ---------------------------------------------
+
 load_or(paths: list of string, fallback: string): string
 {
 	for(; paths != nil; paths = tl paths) {
@@ -179,9 +318,9 @@ build_system_prompt(): string
 	runtime := sys->sprint(
 		"\n\nRuntime:\n" +
 		"- Live editable context: /n/llm/%s/messages/ (turn dirs 0, 1, ... with role, content, tool_calls). You can inspect or prune turns with `rm /n/llm/%s/messages/<n>` or `echo 'trim keep N' > /n/llm/%s/ctl`.\n" +
-		"- Session transcript snapshot: %s (updated after every turn).\n" +
+		"- Persistent memory & transcript (SQLite3 + FTS5): %s (tables: sessions, turns, turns_fts). Search past sessions as memory using `sql %s 'SELECT rowid, role, content FROM turns_fts WHERE turns_fts MATCH ''<query>'' ORDER BY bm25(turns_fts) LIMIT 10'`.\n" +
 		"- Meter: each tool result ends with `[meter: turns=N ctx=~T/M (P%%) cost=~$C elapsed=Es]`.",
-		llmconn, llmconn, llmconn, transcript_path
+		llmconn, llmconn, llmconn, dbpath, dbpath
 	);
 	return base + runtime;
 }
@@ -199,7 +338,7 @@ setup_session(sys_prompt, tools_md: string): int
 	return 1;
 }
 
-# --- Meter & Transcript Snapshot ----------------------------------------
+# --- Meter --------------------------------------------------------------
 
 estimate_context_tokens(): int
 {
@@ -240,73 +379,6 @@ format_meter(ctx_toks: int): string
 		pct = (ctx_toks * 100) / max_context;
 	return sys->sprint("[meter: turns=%d ctx=~%d/%d (%d%%) cost=~$%.5f elapsed=%.1fs]",
 		turn_count, ctx_toks, max_context, pct, cum_cost, elapsed_s);
-}
-
-write_transcript_json()
-{
-	mdir := sys->sprint("/n/llm/%s/messages", llmconn);
-	fd := sys->open(mdir, Sys->OREAD);
-	if(fd == nil)
-		return;
-
-	maxidx := -1;
-	present := array[64] of { * => 0 };
-	for(;;) {
-		(n, a) := sys->dirread(fd);
-		if(n <= 0)
-			break;
-		for(i := 0; i < len a; i++) {
-			nm := a[i].name;
-			if(nm == "clone")
-				continue;
-			idx := int nm;
-			if(idx >= 0 && string idx == nm) {
-				if(idx >= len present) {
-					np := array[idx + 64] of { * => 0 };
-					np[0:] = present;
-					present = np;
-				}
-				present[idx] = 1;
-				if(idx > maxidx)
-					maxidx = idx;
-			}
-		}
-	}
-
-	items: list of ref JValue;
-	for(i := 0; i <= maxidx; i++) {
-		if(!present[i])
-			continue;
-		role := read_field(i, "role");
-		content := read_field(i, "content");
-		tc := read_field(i, "tool_calls");
-		tcid := read_field(i, "tool_call_id");
-		fields: list of (string, ref JValue);
-		fields = ("turn", json->jvint(i)) :: fields;
-		fields = ("role", json->jvstring(role)) :: fields;
-		fields = ("content", json->jvstring(content)) :: fields;
-		if(tc != "")
-			fields = ("tool_calls", json->jvstring(tc)) :: fields;
-		if(tcid != "")
-			fields = ("tool_call_id", json->jvstring(tcid)) :: fields;
-		items = json->jvobject(fields) :: items;
-	}
-
-	# reverse to chronological order
-	rev: list of ref JValue;
-	for(; items != nil; items = tl items)
-		rev = hd items :: rev;
-	arr := array[len rev] of ref JValue;
-	k := 0;
-	for(; rev != nil; rev = tl rev)
-		arr[k++] = hd rev;
-
-	doc := json->jvobject(
-		("model", json->jvstring(model_name)) ::
-		("llmconn", json->jvstring(llmconn)) ::
-		("turns", json->jvarray(arr)) :: nil
-	);
-	write_file(transcript_path, doc.text() + "\n");
 }
 
 # --- Main Loop ----------------------------------------------------------
@@ -350,9 +422,10 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt, tools_md: string)
 		write_field(ut, "role", "user");
 		write_field(ut, "content", input);
 		turn_count++;
-		write_transcript_json();
+		db_log_turn(ut, "user", input, "", "", "", 0, len input / 4, cum_cost);
 
 		for(;;) {
+			t0 := sys->millisec();
 			prompt_toks := estimate_context_tokens();
 			asst := next_free_turn();
 			if(!send_ctl("send")) {
@@ -365,11 +438,12 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt, tools_md: string)
 			if(finish == "tool_calls")
 				tc_text = read_field(asst, "tool_calls");
 
+			dt := sys->millisec() - t0;
 			comp_toks := (len content + len tc_text) / 4;
 			cum_cost += real prompt_toks * price_prompt + real comp_toks * price_completion;
 			turn_count++;
 			ctx_now := estimate_context_tokens();
-			write_transcript_json();
+			db_log_turn(asst, "assistant", content, tc_text, "", finish, dt, ctx_now, cum_cost);
 
 			if(finish == "tool_calls") {
 				(calls, perr) := parse_tool_calls(tc_text);
@@ -382,11 +456,13 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt, tools_md: string)
 					cmd := get_string_arg(call.args, "command");
 					timeout := get_int_arg(call.args, "timeout", 0);
 					logf(sys->sprint("[shell] %s\n", cmd));
+					t1 := sys->millisec();
 					res := "";
 					if(call.name == "shell" && cmd != nil)
 						res = tool_shell(ctxt, cmd, timeout);
 					else
 						res = sys->sprint("Error: only `shell` tool is available (got %q)", call.name);
+					res_dt := sys->millisec() - t1;
 					meter := format_meter(estimate_context_tokens());
 					logf(sys->sprint("%s\n", meter));
 
@@ -399,15 +475,17 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt, tools_md: string)
 					write_field(tt, "tool_call_id", call.id);
 					write_field(tt, "content", res + "\n" + meter);
 					turn_count++;
-					write_transcript_json();
+					db_log_turn(tt, "tool", res, "", call.id, "", res_dt, estimate_context_tokens(), cum_cost);
 				}
 				continue;
 			}
 
-			if(quietmode)
+			if(quietmode) {
 				sys->print("%s\n<<<AGENT_END>>>\n", content);
-			else
+				logf(sys->sprint("%s\n", format_meter(ctx_now)));
+			} else {
 				sys->print("%s\n%s\n", content, format_meter(ctx_now));
+			}
 			break;
 		}
 	}
