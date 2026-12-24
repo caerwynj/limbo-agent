@@ -1,3 +1,5 @@
 *.dis
 *.sbl
+*.log
+transcript.json
 
