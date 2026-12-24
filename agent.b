@@ -52,6 +52,8 @@ quietmode: int = 0;
 
 start_ms: int = 0;
 turn_count: int = 0;
+cum_in_toks: int = 0;
+cum_out_toks: int = 0;
 cum_cost: real = 0.0;
 
 dbpath: string = "transcript.db";
@@ -316,11 +318,9 @@ build_system_prompt(): string
 {
 	base := load_or(list of {"/lib/llm/system.md", "./system.md"}, default_system_prompt());
 	runtime := sys->sprint(
-		"\n\nRuntime:\n" +
-		"- Live editable context: /n/llm/%s/messages/ (turn dirs 0, 1, ... with role, content, tool_calls). You can inspect or prune turns with `rm /n/llm/%s/messages/<n>` or `echo 'trim keep N' > /n/llm/%s/ctl`.\n" +
-		"- Persistent memory & transcript (SQLite3 + FTS5): %s (tables: sessions, turns, turns_fts). Search past sessions as memory using `sql %s 'SELECT rowid, role, content FROM turns_fts WHERE turns_fts MATCH ''<query>'' ORDER BY bm25(turns_fts) LIMIT 10'`.\n" +
-		"- Meter: each tool result ends with `[meter: turns=N ctx=~T/M (P%%) cost=~$C elapsed=Es]`.",
-		llmconn, llmconn, llmconn, dbpath, dbpath
+		"\n\nYour editable live context is stored in /n/llm/%s/messages/ (numbered turn directories 0, 1, ... each containing role, content, tool_calls, and tool_call_id) and /n/llm/%s/system. The framework writes each turn there. You can edit any turn's content file to shorten or reorganize it, delete turns with `rm /n/llm/%s/messages/<n>`, or drop oldest turns with `echo 'trim keep N' > /n/llm/%s/ctl`; whatever is in /n/llm/%s/messages/ is what gets sent next. Good context management reduces overhead and removes irrelevant information so you can stay focused and do better work. Full verbatim history across this and prior sessions is also archived in SQLite3 + FTS5 at %s (tables: sessions, turns, turns_fts), searchable anytime with `sqlite3 %s \"SELECT rowid, role, content FROM turns_fts WHERE turns_fts MATCH '...' ORDER BY bm25(turns_fts) LIMIT 10\"`.\n\n" +
+		"After each turn the framework appends one line with the turn number, the current context size, cumulative tokens and cost so far, and elapsed time (e.g. `[turn=3 ctx=~1200/%d (0%%) tok=~2400in+180out cost=~$0.00031 elapsed=4.2s]`). When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.",
+		llmconn, llmconn, llmconn, llmconn, llmconn, dbpath, dbpath, max_context
 	);
 	return base + runtime;
 }
@@ -377,8 +377,8 @@ format_meter(ctx_toks: int): string
 	pct := 0;
 	if(max_context > 0)
 		pct = (ctx_toks * 100) / max_context;
-	return sys->sprint("[meter: turns=%d ctx=~%d/%d (%d%%) cost=~$%.5f elapsed=%.1fs]",
-		turn_count, ctx_toks, max_context, pct, cum_cost, elapsed_s);
+	return sys->sprint("[turn=%d ctx=~%d/%d (%d%%) tok=~%din+%dout cost=~$%.5f elapsed=%.1fs]",
+		turn_count, ctx_toks, max_context, pct, cum_in_toks, cum_out_toks, cum_cost, elapsed_s);
 }
 
 # --- Main Loop ----------------------------------------------------------
@@ -440,6 +440,8 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt, tools_md: string)
 
 			dt := sys->millisec() - t0;
 			comp_toks := (len content + len tc_text) / 4;
+			cum_in_toks += prompt_toks;
+			cum_out_toks += comp_toks;
 			cum_cost += real prompt_toks * price_prompt + real comp_toks * price_completion;
 			turn_count++;
 			ctx_now := estimate_context_tokens();
@@ -693,13 +695,16 @@ tool_shell(ctxt: ref Draw->Context, cmd: string, timeout: int): string
 		res = sh->system(ctxt, full);
 	} else {
 		done := chan[1] of string;
+		pidc := chan[1] of int;
 		timer := chan[1] of int;
-		spawn run_shell(ctxt, full, done);
+		spawn run_shell(ctxt, full, pidc, done);
+		cpid := <-pidc;
 		spawn timer_fn(timeout * 1000, timer);
 		alt {
 		r := <-done =>
 			res = r;
 		<-timer =>
+			killgrp(cpid);
 			sys->remove(tmp);
 			return sys->sprint("Error: command timed out after %ds", timeout);
 		}
@@ -717,9 +722,17 @@ tool_shell(ctxt: ref Draw->Context, cmd: string, timeout: int): string
 	return output;
 }
 
-run_shell(ctxt: ref Draw->Context, cmd: string, done: chan of string)
+run_shell(ctxt: ref Draw->Context, cmd: string, pidc: chan of int, done: chan of string)
 {
+	pidc <-= sys->pctl(Sys->NEWPGRP, nil);
 	done <-= sh->system(ctxt, cmd);
+}
+
+killgrp(pid: int)
+{
+	fd := sys->open(sys->sprint("/prog/%d/ctl", pid), Sys->OWRITE);
+	if(fd != nil)
+		sys->fprint(fd, "killgrp");
 }
 
 timer_fn(ms: int, c: chan of int)
@@ -731,8 +744,8 @@ timer_fn(ms: int, c: chan of int)
 default_system_prompt(): string
 {
 	return
-		"You are a coding agent running inside a minimal Inferno OS framework: one loop sends this conversation to you, executes the `shell` commands you call, and appends their stdout and stderr. Nothing else is decided for you.\n\n" +
-		"Tool: `shell` (Inferno sh). Everything in Inferno is a file in the 9P namespace (/mnt/registry, /n/*, /lib, /man). Use single quotes '...' (not double quotes) in Inferno sh for strings containing `=` or `#`.";
+		"You are a coding agent running on Inferno OS. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.\n\n" +
+		"Tool: `shell` (Inferno `sh`; use single quotes `'...'` for strings containing `=` or `#`). Every service and device in Inferno (`/mnt/registry`, `/n/*`, `/lib`, `/man`) is a file in the 9P namespace. You may set an optional `timeout` per command and write or compile any scripts or Limbo tools you need.";
 }
 
 default_tools_md(): string
