@@ -432,7 +432,17 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt, tools_md: string)
 				logf(sys->sprint("Error: ctl send failed: %r\n"));
 				break;
 			}
-			finish := read_field(asst, "finish_reason");
+			(finish, ferr) := read_field_err(asst, "finish_reason");
+			if(ferr != nil || finish == "error") {
+				if(ferr != nil)
+					logf(sys->sprint("Error from llmfs: %s\n", ferr));
+				else
+					logf("Error from llmfs: api error\n");
+				sys->remove(sys->sprint("/n/llm/%s/messages/%d", llmconn, asst));
+				if(quietmode)
+					sys->print("\n<<<AGENT_END>>>\n");
+				break;
+			}
 			content := read_field(asst, "content");
 			tc_text := "";
 			if(finish == "tool_calls")
@@ -550,6 +560,16 @@ read_field(turn: int, field: string): string
 	if(s == nil)
 		return "";
 	return s;
+}
+
+read_field_err(turn: int, field: string): (string, string)
+{
+	(s, err) := read_all(sys->sprint("/n/llm/%s/messages/%d/%s", llmconn, turn, field));
+	if(err != nil)
+		return ("", err);
+	if(s == nil)
+		return ("", nil);
+	return (s, nil);
 }
 
 send_ctl(cmd: string): int
